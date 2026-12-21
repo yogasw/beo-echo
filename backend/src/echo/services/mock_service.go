@@ -23,6 +23,7 @@ import (
 	"beo-echo/backend/src/database"
 	"beo-echo/backend/src/echo/repositories"
 	"beo-echo/backend/src/lib"
+	"beo-echo/backend/src/netguard"
 	systemConfig "beo-echo/backend/src/systemConfigs"
 )
 
@@ -276,6 +277,9 @@ func executeProxyRequest(ctx context.Context, targetURLString, method, pathStr, 
 			TLSClientConfig: &tls.Config{
 				InsecureSkipVerify: true, // Disable SSL verification
 			},
+			// Refuse internal/metadata destinations (SSRF), checked on the
+			// resolved IP at dial time.
+			DialContext: netguard.DialContext,
 		},
 		// Never follow redirects: a forwarder must hand the 3xx back to its
 		// caller and let the caller decide. Go's default policy would follow

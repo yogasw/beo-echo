@@ -75,17 +75,22 @@ func JWTAuthMiddleware() gin.HandlerFunc {
 			return
 		}
 
+		// The token must belong to an existing user: a deleted user's token is
+		// not a session anymore.
+		var user database.User
+		if err := database.DB.Where("id = ?", claims.UserID).First(&user).Error; err != nil {
+			c.JSON(http.StatusUnauthorized, gin.H{
+				"success": false,
+				"message": "Invalid or expired token",
+			})
+			c.Abort()
+			return
+		}
+
 		// Set user info in the context for handlers to use
 		c.Set("userID", claims.UserID)
 		c.Set("name", claims.Name)
-
-		// Get user from database to check if they're an owner
-		var user database.User
-		if err := database.DB.Where("id = ?", claims.UserID).First(&user).Error; err == nil {
-			c.Set("isOwner", user.IsOwner)
-		} else {
-			c.Set("isOwner", false)
-		}
+		c.Set("isOwner", user.IsOwner)
 
 		c.Next()
 	}

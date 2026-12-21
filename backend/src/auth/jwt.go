@@ -52,6 +52,7 @@ func GenerateJWTFromString(plainText string) (string, error) {
 		UserID: plainText,
 		Name:   "",
 		RegisteredClaims: jwt.RegisteredClaims{
+			Audience: jwt.ClaimStrings{LogHashAudience},
 			// Token expires in 24 hours
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(24 * time.Hour)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
@@ -97,8 +98,42 @@ func GenerateRefreshToken(user *database.User) (string, error) {
 	return tokenString, nil
 }
 
-// ValidateToken validates the given token and returns the claims
+// LogHashAudience marks the integrity tokens attached to request logs
+// (logs_hash). They are signed with the same secret as session tokens, so they
+// must never be accepted as a login token: anyone who can read a project's
+// logs can read them.
+const LogHashAudience = "beo-echo:log-hash"
+
+// ValidateToken validates a session (access/refresh) token and returns the
+// claims. Log-hash tokens are rejected.
 func ValidateToken(tokenString string) (*JWTClaims, error) {
+	claims, err := parseToken(tokenString)
+	if err != nil {
+		return nil, err
+	}
+	for _, aud := range claims.Audience {
+		if aud == LogHashAudience {
+			return nil, errors.New("invalid token audience")
+		}
+	}
+	return claims, nil
+}
+
+// ValidateLogHashToken validates a logs_hash integrity token.
+func ValidateLogHashToken(tokenString string) (*JWTClaims, error) {
+	claims, err := parseToken(tokenString)
+	if err != nil {
+		return nil, err
+	}
+	for _, aud := range claims.Audience {
+		if aud == LogHashAudience {
+			return claims, nil
+		}
+	}
+	return nil, errors.New("not a log hash token")
+}
+
+func parseToken(tokenString string) (*JWTClaims, error) {
 	// Parse and validate the token
 	token, err := jwt.ParseWithClaims(tokenString, &JWTClaims{}, func(token *jwt.Token) (interface{}, error) {
 		// Validate the signing method

@@ -131,3 +131,22 @@ func TestShouldRotateRefreshToken(t *testing.T) {
 	shouldRotate = ShouldRotateRefreshToken(invalidToken)
 	assert.True(t, shouldRotate, "Invalid token should trigger rotation")
 }
+
+func TestLogHashTokenIsNotASessionToken(t *testing.T) {
+	lib.SetJWTSecret("test_secret_loghash")
+
+	logToken, err := GenerateJWTFromString("d41d8cd98f00b204e9800998ecf8427e")
+	assert.NoError(t, err)
+
+	_, err = ValidateToken(logToken)
+	assert.Error(t, err, "a logs_hash token must not validate as a session token")
+
+	claims, err := ValidateLogHashToken(logToken)
+	assert.NoError(t, err)
+	assert.Equal(t, "d41d8cd98f00b204e9800998ecf8427e", claims.UserID)
+
+	session, err := GenerateToken(&database.User{ID: "u1", Name: "Test User"})
+	assert.NoError(t, err)
+	_, err = ValidateLogHashToken(session)
+	assert.Error(t, err, "a session token must not validate as a logs_hash token")
+}
