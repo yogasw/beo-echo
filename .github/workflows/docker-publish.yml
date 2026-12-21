@@ -4,11 +4,12 @@ on:
   pull_request:
     branches:
       - release
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, closed]
 
 jobs:
   check-source-branch:
     name: Validate PR Source Branch
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
 
     permissions:
@@ -133,10 +134,17 @@ jobs:
         run: |
           VERSION=v${{ steps.read_version.outputs.version }}
 
-          if [ -z "${{ vars.GEMINI_MODEL }}" ] || [ -z "${{ secrets.GEMINI_API_KEY }}" ]; then
+          # Normalize GEMINI_MODEL: convert Unicode dashes (e.g. U+2011
+          # from copy-paste) to ASCII '-', strip whitespace/quotes and an
+          # optional "models/" prefix, since the URL below already
+          # adds it. A value like "models/gemini-3.8-flash" otherwise
+          # fails with "unexpected model name format".
+          GEMINI_MODEL=$(printf "%s" "${{ vars.GEMINI_MODEL }}" | python3 -c 'import sys, unicodedata; s = sys.stdin.read().strip().strip(chr(34)); s = "".join("-" if unicodedata.category(ch) == "Pd" else ch for ch in s if not ch.isspace()); print(s.removeprefix("models/"))')
+          if [ -z "$GEMINI_MODEL" ] || [ -z "${{ secrets.GEMINI_API_KEY }}" ]; then
             echo "::error::GEMINI_MODEL or GEMINI_API_KEY secret is missing. Check repository secrets/permissions."
             exit 1
           fi
+          echo "Using Gemini model: $GEMINI_MODEL"
 
           # Write commit logs to file to avoid shell interpretation issues
           printf "%s\n" "$COMMIT_LOG" > commit_log.txt
@@ -144,7 +152,7 @@ jobs:
 
           PROMPT=$(printf "Release version: %s\n\nPull Request: %s\n\nDescription:\n%s\n\nCommits:\n%s\n\nYou are an agent responsible for generating GitHub release summaries from pull request commits. Write the summary using only a numbered list under the relevant categories: New Features, Improvements, or Bug Fixes. Only include categories that are present based on the commit messages. Do not add any introductory sentences like \"This release includes...\" or \"In this version...\". Go straight to the list, and describe each item as specifically as possible based on the available commit details. Maintain a clear, professional tone appropriate for public changelogs." "$VERSION" "$PR_TITLE" "$PR_BODY" "$COMMITS")
           echo "Prompt: $PROMPT"
-          RESPONSE=$(curl -sS "https://generativelanguage.googleapis.com/v1beta/models/${{ vars.GEMINI_MODEL }}:generateContent?key=${{ secrets.GEMINI_API_KEY }}" \
+          RESPONSE=$(curl -sS "https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${{ secrets.GEMINI_API_KEY }}" \
             -H 'Content-Type: application/json' \
             -X POST \
             -d '{
@@ -252,7 +260,15 @@ jobs:
 
           rm -f commit_log.txt
 
+      - name: Upload updated CHANGELOG for public release job
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-changelog
+          path: CHANGELOG.md
+          overwrite: true
+
       - name: Create Pull Request to update CHANGELOG.md
+        id: changelog_pr
         uses: peter-evans/create-pull-request@4e1beaa7521e8b457b572c090b25bd3db56bf1c5 # v5.0.3
         with:
           commit-message: "chore: update CHANGELOG.md for v${{ steps.read_version.outputs.version }}"
@@ -261,15 +277,38 @@ jobs:
           branch: changelog/update-${{ steps.read_version.outputs.version }}
           base: main
 
+      # Do NOT merge the changelog PR here. Its base is main, which is
+      # also this release PR's head branch: merging it now advances the
+      # head SHA mid-run, the required checks for the new SHA stay
+      # 'expected' (events from GITHUB_TOKEN do not start new runs),
+      # and the release PR can no longer merge. The
+      # merge-changelog-after-release job merges it once this PR has
+      # actually merged.
+
+  # Pages is deployed by dispatching deploy-pages.yml on main instead of calling
+  # it here: a run started by this pull_request event carries the PR ref, which
+  # the github-pages environment's branch policy rejects. A workflow_dispatch
+  # sent with GITHUB_TOKEN still starts a new run, on the ref we pass.
   deploy-pages:
     name: Deploy docs to GitHub Pages
     needs: release-docker-image
+    runs-on: ubuntu-latest
     if: success()
     permissions:
-      contents: read
-      pages: write
-      id-token: write
-    uses: ./.github/workflows/deploy-pages.yml
+      actions: write
+    steps:
+      - name: Dispatch Pages deploy on main
+        uses: actions/github-script@v6
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'deploy-pages.yml',
+              ref: 'main',
+            });
+            console.log('Dispatched deploy-pages.yml on main');
 
   auto-merge-pr:
     name: Auto Merge PR
@@ -302,9 +341,47 @@ jobs:
               return;
             }
 
-            console.log(`Attempting to merge PR #${pr_number}...`);
+            // Enable GitHub auto-merge instead of merging right away:
+            // the required status checks are this workflow's own jobs,
+            // which only turn green once the whole run finishes, so a
+            // direct merge here always fails with "required status
+            // checks are expected". Auto-merge lets GitHub merge the
+            // PR itself as soon as every check passes.
+            console.log(`Enabling auto-merge for PR #${pr_number}...`);
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr_number
+            });
 
             try {
+              await github.graphql(`
+                mutation($prId: ID!) {
+                  enablePullRequestAutoMerge(input: {
+                    pullRequestId: $prId,
+                    expectedHeadOid: "${pr.head.sha}",
+                    mergeMethod: MERGE,
+                    commitHeadline: "[Automated] Merge PR #${pr_number} to release branch",
+                    commitBody: "Auto-merged after successful Docker image build"
+                  }) {
+                    pullRequest { number autoMergeRequest { enabledAt } }
+                  }
+                }`, { prId: pr.node_id });
+              console.log(`Auto-merge enabled for PR #${pr_number}; GitHub will merge it once all checks pass.`);
+            } catch (error) {
+              if (pr.head.sha !== context.payload.pull_request.head.sha) {
+                // Head moved after this run started (e.g. something
+                // merged into main). Required checks belong to the old
+                // SHA, so neither auto-merge nor a direct merge can
+                // succeed until checks run on the new head. Fail
+                // visibly instead of leaving auto-merge waiting forever.
+                core.setFailed(`PR head moved during the run (${context.payload.pull_request.head.sha} -> ${pr.head.sha}); required checks must run on the new head before merging.`);
+                return;
+              }
+              // Fall back to a direct merge (works when no required
+              // checks are pending, e.g. branch protection changed).
+              console.log(`Auto-merge could not be enabled (${error.message}); trying direct merge...`);
               await github.rest.pulls.merge({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
@@ -314,13 +391,11 @@ jobs:
                 commit_message: `Auto-merged after successful Docker image build`
               });
               console.log(`Successfully merged PR #${pr_number}`);
-            } catch (error) {
-              core.setFailed(`Failed to merge PR: ${error.message}`);
             }
 
   create-public-release:
     name: Create Public GitHub Release
-    needs: auto-merge-pr
+    needs: release-docker-image
     runs-on: ubuntu-latest
     if: success()
 
@@ -338,6 +413,12 @@ jobs:
           echo "Version: $version"
           echo "version=$version" >> $GITHUB_OUTPUT
 
+      - name: Download updated CHANGELOG from release job
+        uses: actions/download-artifact@v4
+        with:
+          name: release-changelog
+          path: release-changelog
+
       - name: Checkout target public repository
         uses: actions/checkout@v3
         with:
@@ -347,7 +428,7 @@ jobs:
 
       - name: Copy release notes to public repo
         run: |
-          cp CHANGELOG.md public-repo/
+          cp release-changelog/CHANGELOG.md public-repo/
           cd public-repo
 
           if [[ -z $(git status --porcelain) ]]; then
@@ -365,7 +446,7 @@ jobs:
         run: |
           VERSION=v${{ steps.read_version.outputs.version }}
           # Extract release notes from first occurrence of version to next version or end of file
-          SUMMARY=$(awk "/^## $VERSION/,/^## [^$VERSION]/" CHANGELOG.md | sed '/^## '"$VERSION"'/d' | sed '/^## /,$d')
+          SUMMARY=$(awk "/^## $VERSION/,/^## [^$VERSION]/" release-changelog/CHANGELOG.md | sed '/^## '"$VERSION"'/d' | sed '/^## /,$d')
           echo "summary<<EOF" >> $GITHUB_OUTPUT
           echo "$SUMMARY" >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
@@ -389,3 +470,45 @@ jobs:
       - name: Trigger Deployment
         run: |
           curl -X POST -d {} ${{ secrets.BUILD_HOOK }}
+
+  # Runs on the pull_request 'closed' event for the release PR. Only
+  # after that PR has merged is it safe to merge the changelog PR into
+  # main: main is no longer the head of an open release PR, so moving
+  # it cannot invalidate required checks.
+  merge-changelog-after-release:
+    name: Merge CHANGELOG PR after release
+    if: github.event.action == 'closed' && github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge open changelog PR into main
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const { data: prs } = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              base: 'main',
+            });
+            const changelogPrs = prs.filter(pr =>
+              pr.head.ref.startsWith('changelog/update-'));
+            if (changelogPrs.length === 0) {
+              console.log('No open changelog PR found; nothing to merge.');
+              return;
+            }
+            for (const pr of changelogPrs) {
+              try {
+                await github.rest.pulls.merge({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: pr.number,
+                  merge_method: 'merge',
+                });
+                console.log(`Merged changelog PR #${pr.number} (${pr.head.ref})`);
+              } catch (error) {
+                core.setFailed(`Could not merge changelog PR #${pr.number}: ${error.message}. It stays open for a manual merge.`);
+              }
+            }
