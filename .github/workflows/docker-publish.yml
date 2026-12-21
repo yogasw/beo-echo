@@ -393,6 +393,55 @@ jobs:
               console.log(`Successfully merged PR #${pr_number}`);
             }
 
+            // Wait for the release PR to actually merge, then merge
+            // the changelog PR into main. This cannot rely on the
+            // pull_request 'closed' event: the merge is performed by
+            // GITHUB_TOKEN (auto-merge), and token-raised events do
+            // not start new workflow runs. The required checks are
+            // the Validate and Release Docker jobs, not this job, so
+            // the PR can merge while this job is still polling.
+            let merged = false;
+            for (let attempt = 0; attempt < 60; attempt++) {
+              const { data: current } = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: pr_number
+              });
+              if (current.merged) { merged = true; break; }
+              if (current.state === 'closed') break;
+              await new Promise(resolve => setTimeout(resolve, 10000));
+            }
+            if (!merged) {
+              core.setFailed(`Release PR #${pr_number} did not merge within 10 minutes; changelog PR stays open for a manual merge.`);
+              return;
+            }
+            console.log(`Release PR #${pr_number} merged; merging changelog PR into main...`);
+            const { data: openPrs } = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              base: 'main',
+            });
+            const changelogPrs = openPrs.filter(pr =>
+              pr.head.ref.startsWith('changelog/update-'));
+            if (changelogPrs.length === 0) {
+              console.log('No open changelog PR found; nothing to merge.');
+              return;
+            }
+            for (const pr of changelogPrs) {
+              try {
+                await github.rest.pulls.merge({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: pr.number,
+                  merge_method: 'merge',
+                });
+                console.log(`Merged changelog PR #${pr.number} (${pr.head.ref})`);
+              } catch (error) {
+                core.setFailed(`Could not merge changelog PR #${pr.number}: ${error.message}. It stays open for a manual merge.`);
+              }
+            }
+
   create-public-release:
     name: Create Public GitHub Release
     needs: release-docker-image
