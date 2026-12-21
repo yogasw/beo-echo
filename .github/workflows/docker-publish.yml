@@ -134,11 +134,12 @@ jobs:
         run: |
           VERSION=v${{ steps.read_version.outputs.version }}
 
-          # Normalize GEMINI_MODEL: strip whitespace/quotes and an
+          # Normalize GEMINI_MODEL: convert Unicode dashes (e.g. U+2011
+          # from copy-paste) to ASCII '-', strip whitespace/quotes and an
           # optional "models/" prefix, since the URL below already
           # adds it. A value like "models/gemini-3.8-flash" otherwise
           # fails with "unexpected model name format".
-          GEMINI_MODEL=$(printf "%s" "${{ vars.GEMINI_MODEL }}" | tr -d '[:space:]"' | sed 's#^models/##')
+          GEMINI_MODEL=$(printf "%s" "${{ vars.GEMINI_MODEL }}" | python3 -c 'import sys, unicodedata; s = sys.stdin.read().strip().strip(chr(34)); s = "".join("-" if unicodedata.category(ch) == "Pd" else ch for ch in s if not ch.isspace()); print(s.removeprefix("models/"))')
           if [ -z "$GEMINI_MODEL" ] || [ -z "${{ secrets.GEMINI_API_KEY }}" ]; then
             echo "::error::GEMINI_MODEL or GEMINI_API_KEY secret is missing. Check repository secrets/permissions."
             exit 1
