@@ -52,7 +52,7 @@ func (s *BookmarkService) AddBookmark(projectID string, logData string) error {
 	logHash := logInput.LogsHash
 
 	// verification jwt
-	claim, errV := auth.ValidateToken(logInput.LogsHash)
+	claim, errV := auth.ValidateLogHashToken(logInput.LogsHash)
 	if errV != nil {
 		log.Error().Err(errV).Msg("JWT validation failed")
 		return errors.New("invalid log data: response hash is not a valid JWT")
