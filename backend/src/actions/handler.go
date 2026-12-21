@@ -2,6 +2,7 @@ package actions
 
 import (
 	"beo-echo/backend/src/database"
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -140,6 +141,23 @@ func (h *ActionHandler) CreateAction(c *gin.Context) {
 	})
 }
 
+// getProjectAction loads an action and makes sure it belongs to the project in
+// the URL. The route middleware only checks access to :projectId, so without
+// this check a member of one project could read or change another project's
+// action by its id.
+func (h *ActionHandler) getProjectAction(c *gin.Context, actionID string) (*database.Action, error) {
+	action, err := h.service.GetAction(c.Request.Context(), actionID)
+	if err != nil {
+		return nil, err
+	}
+	if action == nil || action.ProjectID != c.Param("projectId") {
+		return nil, errActionNotInProject
+	}
+	return action, nil
+}
+
+var errActionNotInProject = errors.New("action not found in this project")
+
 // GetAction handles retrieving a single action
 func (h *ActionHandler) GetAction(c *gin.Context) {
 	actionID := c.Param("id")
@@ -151,7 +169,7 @@ func (h *ActionHandler) GetAction(c *gin.Context) {
 		return
 	}
 
-	action, err := h.service.GetAction(c.Request.Context(), actionID)
+	action, err := h.getProjectAction(c, actionID)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{
 			"success": false,
@@ -215,7 +233,7 @@ func (h *ActionHandler) UpdateAction(c *gin.Context) {
 	}
 
 	// Get existing action
-	action, err := h.service.GetAction(c.Request.Context(), actionID)
+	action, err := h.getProjectAction(c, actionID)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{
 			"success": false,
@@ -288,6 +306,14 @@ func (h *ActionHandler) DeleteAction(c *gin.Context) {
 		return
 	}
 
+	if _, err := h.getProjectAction(c, actionID); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{
+			"success": false,
+			"message": "Action not found",
+		})
+		return
+	}
+
 	if err := h.service.DeleteAction(c.Request.Context(), actionID); err != nil {
 		log.Error().Err(err).Msg("failed to delete action")
 		c.JSON(http.StatusInternalServerError, gin.H{
@@ -317,7 +343,7 @@ func (h *ActionHandler) ToggleAction(c *gin.Context) {
 	}
 
 	// Get existing action
-	action, err := h.service.GetAction(c.Request.Context(), actionID)
+	action, err := h.getProjectAction(c, actionID)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{
 			"success": false,
@@ -370,6 +396,14 @@ func (h *ActionHandler) UpdateActionPriority(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "Invalid request: " + err.Error(),
+		})
+		return
+	}
+
+	if _, err := h.getProjectAction(c, actionID); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{
+			"success": false,
+			"message": "Action not found",
 		})
 		return
 	}
