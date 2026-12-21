@@ -33,6 +33,17 @@
 		ready = true;
 	});
 
+	// Only ever hand the browser to an http(s) URL: anything else (javascript:,
+	// data:) would run in this origin, where the session token lives.
+	function isSafeRedirect(raw: string): boolean {
+		try {
+			const u = new URL(raw);
+			return u.protocol === 'https:' || u.protocol === 'http:';
+		} catch {
+			return false;
+		}
+	}
+
 	async function decide(approve: boolean) {
 		if (!requestId || isWorking) return;
 		isWorking = true;
@@ -56,8 +67,11 @@
 
 			// Hand control back to the MCP client at its redirect URL (carries the
 			// authorization code on approve, or an error on deny).
-			if (data.redirect_url) {
+			if (data.redirect_url && isSafeRedirect(data.redirect_url)) {
 				window.location.href = data.redirect_url;
+			} else if (data.redirect_url) {
+				error = 'Refusing to redirect to an unsafe URL.';
+				isWorking = false;
 			} else {
 				error = 'The server did not return a redirect URL.';
 				isWorking = false;
