@@ -1,6 +1,7 @@
 package http
 
 import (
+	"beo-echo/backend/src/netguard"
 	"context"
 	"fmt"
 	"io"
@@ -30,6 +31,8 @@ func NewExecutor() *HttpExecutor {
 		client: &http.Client{
 			// Note: timeout could also be configurable per request later
 			Timeout: 30 * time.Second,
+			// Refuse internal/metadata destinations (SSRF), also after redirects.
+			Transport: netguard.Transport(),
 		},
 	}
 }

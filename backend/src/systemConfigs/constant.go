@@ -22,6 +22,10 @@ const (
 
 	JWT_SECRET = "JWT_SECRET" // JWT secret for signing tokens
 
+	// Outbound requests (proxy forwarding, replay) may reach private/loopback
+	// addresses only when this is true. Link-local/metadata stays blocked.
+	ALLOW_PRIVATE_NETWORK_TARGETS = "ALLOW_PRIVATE_NETWORK_TARGETS"
+
 	// AI Configuration
 	AI_PROVIDER     = "AI_PROVIDER"     // AI provider (gemini, openai, custom)
 	AI_API_KEY      = "AI_API_KEY"      // API key for AI service
@@ -110,6 +114,12 @@ var DefaultConfigSettings = map[SystemConfigKey]ConfigSetting{
 		Value:       "100",
 		Description: "Maximum number of projects allowed in a workspace",
 		Category:    "Limits",
+	},
+	ALLOW_PRIVATE_NETWORK_TARGETS: {
+		Type:        TypeBoolean,
+		Value:       "false",
+		Description: "Allow proxy forwarding and replays to reach private, loopback and internal network addresses (cloud metadata stays blocked)",
+		Category:    "Security",
 	},
 	JWT_SECRET: {
 		Type:        TypeString,

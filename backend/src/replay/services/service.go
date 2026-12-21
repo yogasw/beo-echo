@@ -1,6 +1,7 @@
 package services
 
 import (
+	"beo-echo/backend/src/netguard"
 	"context"
 	"net/http"
 	"time"
@@ -42,7 +43,8 @@ func NewReplayService(repo ReplayRepository) *ReplayService {
 	return &ReplayService{
 		repo: repo,
 		client: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:   30 * time.Second,
+			Transport: netguard.Transport(),
 		},
 	}
 }
@@ -114,9 +116,8 @@ type UpdateReplayRequest struct {
 	Config         *map[string]any `json:"config"`   // Optional configuration for specific protocols
 
 	// Response fields for updating histories
-	ResponseStatus *int            `json:"response_status"`
-	ResponseMeta   *string         `json:"response_meta"`
-	ResponseBody   *string         `json:"response_body"`
-	LatencyMS      *int            `json:"latency_ms"`
+	ResponseStatus *int    `json:"response_status"`
+	ResponseMeta   *string `json:"response_meta"`
+	ResponseBody   *string `json:"response_body"`
+	LatencyMS      *int    `json:"latency_ms"`
 }
-
