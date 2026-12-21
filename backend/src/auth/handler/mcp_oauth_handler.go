@@ -3,6 +3,7 @@ package handler
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -64,7 +65,7 @@ func (h *MCPOAuthHandler) AuthorizationServerMetadata(c *gin.Context) {
 		"scopes_supported":                      []string{"mcp"},
 		"response_types_supported":              []string{"code"},
 		"grant_types_supported":                 []string{"authorization_code"},
-		"code_challenge_methods_supported":      []string{"S256", "plain"},
+		"code_challenge_methods_supported":      []string{"S256"},
 		"token_endpoint_auth_methods_supported": []string{"none"},
 	})
 }
@@ -120,16 +121,25 @@ func (h *MCPOAuthHandler) Authorize(c *gin.Context) {
 	challenge := q.Get("code_challenge")
 	challengeMethod := q.Get("code_challenge_method")
 
-	if respType != "code" {
-		h.redirectError(c, redirectURI, state, "unsupported_response_type", "only response_type=code is supported")
-		return
-	}
 	if clientID == "" || redirectURI == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "error_description": "client_id and redirect_uri are required"})
 		return
 	}
-	if challengeMethod == "" {
-		challengeMethod = "plain"
+	// Validate redirect_uri before ever redirecting to it: an unchecked value
+	// turns this endpoint into an open redirect, and a javascript: URI would run
+	// in this origin when the consent page navigates to it.
+	if err := validateRedirectURI(redirectURI); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "error_description": err.Error()})
+		return
+	}
+	if respType != "code" {
+		h.redirectError(c, redirectURI, state, "unsupported_response_type", "only response_type=code is supported")
+		return
+	}
+	// PKCE with S256 is mandatory (OAuth 2.1 / MCP authorization spec).
+	if challenge == "" || challengeMethod != "S256" {
+		h.redirectError(c, redirectURI, state, "invalid_request", "code_challenge with code_challenge_method=S256 is required")
+		return
 	}
 
 	req := database.OAuthAuthRequest{
@@ -184,6 +194,11 @@ func (h *MCPOAuthHandler) Approve(c *gin.Context) {
 	}
 	if req.IsExpired(time.Now()) || req.Status != "pending" {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Authorization request is no longer valid"})
+		return
+	}
+	// Defense in depth: requests stored before redirect validation existed.
+	if err := validateRedirectURI(req.RedirectURI); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Authorization request has an invalid redirect_uri"})
 		return
 	}
 
@@ -253,12 +268,30 @@ func (h *MCPOAuthHandler) Token(c *gin.Context) {
 		return
 	}
 
-	// PKCE verification.
-	if req.CodeChallenge != "" {
-		if !verifyPKCE(req.CodeChallenge, req.CodeChallengeMethod, body.CodeVerifier) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant", "error_description": "PKCE verification failed"})
-			return
-		}
+	// The code is bound to the client and redirect_uri it was issued for.
+	if body.ClientID == "" || body.ClientID != req.ClientID {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant", "error_description": "client_id does not match the authorization request"})
+		return
+	}
+	if body.RedirectURI != "" && body.RedirectURI != req.RedirectURI {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant", "error_description": "redirect_uri does not match the authorization request"})
+		return
+	}
+
+	// PKCE verification is mandatory.
+	if req.CodeChallenge == "" || !verifyPKCE(req.CodeChallenge, req.CodeChallengeMethod, body.CodeVerifier) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant", "error_description": "PKCE verification failed"})
+		return
+	}
+
+	// Burn the code atomically before minting, so two concurrent exchanges of
+	// the same code cannot both get a token.
+	burn := h.db.WithContext(c.Request.Context()).Model(&database.OAuthAuthRequest{}).
+		Where("id = ? AND status = ? AND code = ?", req.ID, "approved", body.Code).
+		Updates(map[string]interface{}{"status": "used", "code": nil})
+	if burn.Error != nil || burn.RowsAffected != 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant", "error_description": "code is no longer valid"})
+		return
 	}
 
 	// Mint the access token (a PAT) for the approving user.
@@ -268,12 +301,6 @@ func (h *MCPOAuthHandler) Token(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error", "error_description": err.Error()})
 		return
 	}
-
-	// Burn the code so it cannot be replayed.
-	h.db.WithContext(c.Request.Context()).Model(&req).Updates(map[string]interface{}{
-		"status": "used",
-		"code":   nil,
-	})
 
 	c.JSON(http.StatusOK, gin.H{
 		"access_token": result.PlainToken,
@@ -289,13 +316,39 @@ func verifyPKCE(challenge, method, verifier string) bool {
 	if verifier == "" {
 		return false
 	}
-	switch method {
-	case "S256":
-		sum := sha256.Sum256([]byte(verifier))
-		computed := base64.RawURLEncoding.EncodeToString(sum[:])
-		return pat.ConstantTimeEqual(computed, challenge)
-	default: // "plain"
-		return pat.ConstantTimeEqual(verifier, challenge)
+	if method != "S256" {
+		return false
+	}
+	sum := sha256.Sum256([]byte(verifier))
+	computed := base64.RawURLEncoding.EncodeToString(sum[:])
+	return pat.ConstantTimeEqual(computed, challenge)
+}
+
+// validateRedirectURI accepts only absolute https URLs, or http on a loopback
+// host (native MCP clients listen on localhost). Anything else — javascript:,
+// data:, relative paths, userinfo tricks, fragments — is rejected.
+func validateRedirectURI(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || !u.IsAbs() || u.Host == "" || u.Opaque != "" {
+		return errors.New("redirect_uri must be an absolute http(s) URL")
+	}
+	if u.User != nil {
+		return errors.New("redirect_uri must not contain credentials")
+	}
+	if u.Fragment != "" || strings.Contains(raw, "#") {
+		return errors.New("redirect_uri must not contain a fragment")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		switch strings.ToLower(u.Hostname()) {
+		case "localhost", "127.0.0.1", "::1":
+			return nil
+		}
+		return errors.New("redirect_uri must use https (http is allowed only for localhost)")
+	default:
+		return errors.New("redirect_uri must use https (http is allowed only for localhost)")
 	}
 }
 
